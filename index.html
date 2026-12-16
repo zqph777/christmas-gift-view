@@ -21,6 +21,47 @@
   <p id="status" role="status">正在打开圣诞礼物…</p>
   <script type="module">
     const status = document.getElementById('status');
+    async function loadGift() {
+      const request = range => fetch('./gift.bin', {
+        credentials: 'omit', referrerPolicy: 'no-referrer', headers: { Range: range }
+      });
+      const first = await request('bytes=0-0');
+      if (first.status === 200) return new Uint8Array(await first.arrayBuffer());
+      const size = Number(/^bytes 0-0\/(\d+)$/.exec(first.headers.get('Content-Range'))?.[1]);
+      if (first.status !== 206 || !Number.isSafeInteger(size) || size < 29 || size > 32 * 1024 * 1024) {
+        throw new Error('Invalid package size');
+      }
+      const content = new Uint8Array(size);
+      content.set(new Uint8Array(await first.arrayBuffer()), 0);
+      let downloaded = 1;
+      let displayed = -5;
+      const partCount = 8;
+      async function readPart(part) {
+        const start = 1 + Math.floor((size - 1) * part / partCount);
+        const end = Math.floor((size - 1) * (part + 1) / partCount);
+        const response = await request('bytes=' + start + '-' + end);
+        if (response.status !== 206 || response.headers.get('Content-Range') !== 'bytes '+start+'-'+end+'/'+size) {
+          throw new Error('Invalid package range');
+        }
+        const reader = response.body.getReader();
+        let position = start;
+        while (position <= end) {
+          const { done, value } = await reader.read();
+          if (done || position + value.length > end + 1) throw new Error('Incomplete package');
+          content.set(value, position);
+          position += value.length;
+          downloaded += value.length;
+          const percent = Math.floor(100 * downloaded / size);
+          if (percent >= displayed + 5) {
+            displayed = percent;
+            status.textContent = '正在打开圣诞礼物… ' + percent + '%';
+          }
+        }
+      }
+      await Promise.all(Array.from({ length: partCount }, (_, part) => readPart(part)));
+      return content;
+    }
+
     const code = location.hash.slice(1);
     if (!/^[A-Za-z0-9_-]{43}$/.test(code)) {
       status.textContent = '请使用收到的完整礼物链接。';
@@ -29,9 +70,8 @@
         const raw = Uint8Array.from(atob(code.replace(/-/g, '+').replace(/_/g, '/') + '='), ch => ch.charCodeAt(0));
         const digest = await crypto.subtle.digest('SHA-256', raw);
         const key = await crypto.subtle.importKey('raw', digest, 'AES-GCM', false, ['decrypt']);
-        const response = await fetch('./gift.bin', { credentials: 'omit', referrerPolicy: 'no-referrer' });
-        if (!response.ok) throw new Error('Request failed');
-        const encrypted = new Uint8Array(await response.arrayBuffer());
+        const encrypted = await loadGift();
+        status.textContent = '正在展开圣诞礼物…';
         const decrypted = await crypto.subtle.decrypt(
           { name: 'AES-GCM', iv: encrypted.subarray(0, 12) },
           key,

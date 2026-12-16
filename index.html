@@ -9,85 +9,162 @@
   <title>一份圣诞礼物</title>
   <style>
     html, body { width: 100%; height: 100%; margin: 0 }
-    body {
-      display: grid; place-items: center; background: #081529; color: #f6e6c3;
-      font: 17px/1.7 system-ui, sans-serif; text-align: center;
-    }
-    p { margin: 24px }
+    body { background: #081529; color: #f6e6c3; font: 17px/1.7 system-ui, sans-serif; text-align: center }
     iframe { position: fixed; inset: 0; width: 100%; height: 100%; border: 0 }
+    main { position: fixed; inset: 0; display: grid; place-content: center; gap: 12px; z-index: 1; background: #081529 }
+    [hidden] { display: none !important }
+    button { font: inherit; margin: auto; padding: 4px 18px; border-radius: 24px; border: 1px solid #eac87c80; background: none; color: inherit; cursor: pointer }
+    progress { width: 180px; height: 3px; margin: 0 auto; accent-color: #f8d188; border: 0 }
+    progress::-webkit-progress-bar { background: #eac87c29 }
+    progress::-webkit-progress-value { background: #f8d188; transition: width .2s }
   </style>
 </head>
 <body>
-  <p id="status" role="status">正在打开圣诞礼物…</p>
+  <main id="loading">
+    <div id="status" role="status">正在打开圣诞礼物…</div>
+    <progress max="100" value="0" aria-label="水晶球加载进度"></progress>
+    <button type="button" hidden>重新连接</button>
+  </main>
   <script type="module">
-    const status = document.getElementById('status');
-    async function loadGift() {
-      const request = range => fetch('./gift.bin', {
-        credentials: 'omit', referrerPolicy: 'no-referrer', headers: { Range: range }
-      });
-      const first = await request('bytes=0-0');
-      if (first.status === 200) return new Uint8Array(await first.arrayBuffer());
-      const size = Number(/^bytes 0-0\/(\d+)$/.exec(first.headers.get('Content-Range'))?.[1]);
-      if (first.status !== 206 || !Number.isSafeInteger(size) || size < 29 || size > 32 * 1024 * 1024) {
-        throw new Error('Invalid package size');
-      }
-      const content = new Uint8Array(size);
-      content.set(new Uint8Array(await first.arrayBuffer()), 0);
-      let downloaded = 1;
-      let displayed = -5;
-      const partCount = 8;
-      async function readPart(part) {
-        const start = 1 + Math.floor((size - 1) * part / partCount);
-        const end = Math.floor((size - 1) * (part + 1) / partCount);
-        const response = await request('bytes=' + start + '-' + end);
-        if (response.status !== 206 || response.headers.get('Content-Range') !== 'bytes '+start+'-'+end+'/'+size) {
-          throw new Error('Invalid package range');
-        }
-        const reader = response.body.getReader();
-        let position = start;
-        while (position <= end) {
-          const { done, value } = await reader.read();
-          if (done || position + value.length > end + 1) throw new Error('Incomplete package');
-          content.set(value, position);
-          position += value.length;
-          downloaded += value.length;
-          const percent = Math.floor(100 * downloaded / size);
-          if (percent >= displayed + 5) {
-            displayed = percent;
-            status.textContent = '正在打开圣诞礼物… ' + percent + '%';
-          }
-        }
-      }
-      await Promise.all(Array.from({ length: partCount }, (_, part) => readPart(part)));
-      return content;
+    const opening = [{"hash":"bb2a24047a93249e38bd5a32b9d18438","size":126926},{"hash":"0361794b6737923f7a860bc0695818f7","size":126926},{"hash":"004e09f8448b76e78b30129be6c727f7","size":126926},{"hash":"e587818dd82bef5c3778de829f861bc3","size":126926},{"hash":"195034588028b61a460a4c10b43c588d","size":126926},{"hash":"f14f2782f12186c7b524c4d3121dd12d","size":126926}];
+    const status = document.querySelector('#status');
+    const progress = document.querySelector('progress');
+    const retry = document.querySelector('button');
+    const code = location.hash.slice(1);
+    const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const cache = window.caches?.open('christmas-gift-view-v3').catch(() => null);
+    let key;
+
+    async function unlock(encrypted, file) {
+      if (encrypted.byteLength !== file.size) throw new Error('Incomplete file');
+      const digest = await crypto.subtle.digest('SHA-256', encrypted);
+      const hash = Array.from(new Uint8Array(digest, 0, 16), b => b.toString(16).padStart(2, '0')).join('');
+      if (hash !== file.hash) throw new Error('Invalid file');
+      const iv = encrypted.subarray(0, 12);
+      const data = await crypto.subtle.decrypt({name:'AES-GCM', iv}, key, encrypted.subarray(12));
+      return new Uint8Array(data);
     }
 
-    const code = location.hash.slice(1);
+    // 每个小文件独立校验、缓存和重试。重试不需要重下已到达的部分。
+    async function download(file, report = () => {}) {
+      const url = new URL(file.hash + '.bin', location.href).href;
+      const storage = await Promise.race([cache, delay(400)]);
+      if (storage) {
+        try {
+          const saved = await Promise.race([storage.match(url), delay(600)]);
+          if (saved) {
+            const bytes = new Uint8Array(await saved.arrayBuffer());
+            const data = await unlock(bytes, file);
+            report(bytes.length);
+            return data;
+          }
+        } catch (error) {
+          if (error.name === 'OperationError') throw error;
+          storage.delete(url).catch(() => {});
+        }
+      }
+      for (let attempt = 0; ; attempt++) {
+        const controller = new AbortController();
+        let timer;
+        function arm() {
+          clearTimeout(timer);
+          timer = setTimeout(() => controller.abort(), 6500);
+        }
+        try {
+          arm();
+          const response = await fetch(attempt ? url + '?retry=' + attempt : url, {
+            signal: controller.signal, credentials: 'omit', referrerPolicy: 'no-referrer',
+            cache: attempt ? 'reload' : 'default'
+          });
+          if (!response.ok || !response.body) throw new Error('Request failed');
+          const reader = response.body.getReader();
+          const bytes = new Uint8Array(file.size);
+          let count = 0;
+          while (count < bytes.length) {
+            const {done, value} = await reader.read();
+            if (done || !value.length) throw new Error('Interrupted transfer');
+            bytes.set(value, count);
+            count += value.length;
+            arm();
+            report(count);
+          }
+          clearTimeout(timer);
+          const data = await unlock(bytes, file);
+          storage?.put(url, new Response(bytes)).catch(() => {});
+          return data;
+        } catch (error) {
+          controller.abort();
+          clearTimeout(timer);
+          if (error.name === 'OperationError' || attempt >= 2) throw error;
+          report(0, true);
+          await delay(250 * (attempt + 1));
+        }
+      }
+    }
+
+    const received = new Map();
+    const total = opening.reduce((sum, file) => sum + file.size, 0);
+    const loaded = new Map();
+    async function firstScene(file) {
+      if (!loaded.has(file)) {
+        const task = download(file, (count, reconnecting) => {
+          received.set(file, count);
+          const bytes = [...received.values()].reduce((a, b) => a+b, 0);
+          const percent = Math.floor(100 * bytes / total);
+          progress.value = percent;
+          if (retry.hidden) status.textContent = reconnecting ? '正在重新连接…' : '正在打开圣诞礼物… ' + percent + '%';
+        }).catch(error => {
+          loaded.delete(file);
+          throw error;
+        });
+        loaded.set(file, task);
+      }
+      return loaded.get(file);
+    }
+
+    async function openGift() {
+      retry.hidden = true;
+      status.textContent = '正在打开圣诞礼物…';
+      try {
+        const parts = await Promise.all(opening.map(firstScene));
+        const stream = new Blob(parts).stream().pipeThrough(new DecompressionStream('gzip'));
+        const html = await new Response(stream).text();
+        const frame = document.createElement('iframe');
+        frame.title = '圣诞礼物';
+        frame.allow = 'autoplay';
+        frame.addEventListener('load', () => {
+          document.getElementById('loading').hidden = true;
+          loaded.clear();
+        }, {once: true});
+        window.loadGiftFile = download;
+        frame.srcdoc = html;
+        document.body.append(frame);
+      } catch (error) {
+        if (error.name === 'OperationError') {
+          status.textContent = '请使用收到的完整礼物链接。';
+          progress.hidden = true;
+        } else {
+          status.textContent = '连接暂时中断，已保留下载进度。';
+          retry.hidden = false;
+        }
+      }
+    }
+
+    window.addEventListener('hashchange', () => location.reload());
     if (!/^[A-Za-z0-9_-]{43}$/.test(code)) {
       status.textContent = '请使用收到的完整礼物链接。';
+      progress.hidden = true;
     } else {
       try {
         const raw = Uint8Array.from(atob(code.replace(/-/g, '+').replace(/_/g, '/') + '='), ch => ch.charCodeAt(0));
         const digest = await crypto.subtle.digest('SHA-256', raw);
-        const key = await crypto.subtle.importKey('raw', digest, 'AES-GCM', false, ['decrypt']);
-        const encrypted = await loadGift();
-        status.textContent = '正在展开圣诞礼物…';
-        const decrypted = await crypto.subtle.decrypt(
-          { name: 'AES-GCM', iv: encrypted.subarray(0, 12) },
-          key,
-          encrypted.subarray(12)
-        );
-        const html = await new Response(
-          new Blob([decrypted]).stream().pipeThrough(new DecompressionStream('gzip'))
-        ).text();
-        const frame = document.createElement('iframe');
-        frame.title = '圣诞礼物';
-        frame.allow = 'autoplay';
-        frame.srcdoc = html;
-        frame.addEventListener('load', () => { status.hidden = true; }, { once: true });
-        document.body.append(frame);
+        key = await crypto.subtle.importKey('raw', digest, 'AES-GCM', false, ['decrypt']);
+        retry.onclick = openGift;
+        window.addEventListener('online', () => { if (!retry.hidden) openGift(); });
+        await openGift();
       } catch {
-        status.textContent = '礼物暂时打不开，请核对完整链接后刷新重试。';
+        status.textContent = '请用新版电脑浏览器打开礼物。';
+        progress.hidden = true;
       }
     }
   </script>

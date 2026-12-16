@@ -107,13 +107,14 @@
       let timer;
       function watch() {
         clearTimeout(timer);
-        timer = setTimeout(() => controller.abort(), 12000);
+        timer = setTimeout(() => controller.abort(), attempt ? 30000 : 12000);
       }
       watch();
       try {
         const response = await fetch(source.url, {
           headers, credentials: source.credentials, referrerPolicy: 'no-referrer',
-          cache: attempt ? 'reload' : 'default', signal: controller.signal
+          // 多个 Range 共用同一地址，避开浏览器对同一缓存项的排队。校验后仍缓存每一段。
+          cache: 'no-store', signal: controller.signal
         });
         if (response.status === 200 && source !== repository) {
           // 兼容忽略 Range 的网络代理，只保留一个整包请求。
@@ -180,12 +181,12 @@
       const pending = parts.filter(part => !part.verified);
       wholeFile = null;
       // 各连接按实际速度领取下一段。仓库接口不可用时，Pages 独立完成余下请求。
-      async function worker(source) {
+      async function worker(source, firstAttempt = 0) {
         while (pending.length && !wholeFile) {
           if (source === repository && (!repoAvailable || repoRequests >= 8)) return;
           const part = pending.shift();
           let route = source;
-          for (let attempt = 0; attempt < 4 && !wholeFile; attempt++) {
+          for (let attempt = firstAttempt; attempt < 4 && !wholeFile; attempt++) {
             if (route === repository) repoRequests++;
             try {
               await transfer(part, route, attempt);
@@ -198,7 +199,13 @@
           }
         }
       }
-      await Promise.all([pages, publicPages, repository, pages, publicPages, repository].map(worker));
+      const routes = [pages, publicPages, repository, pages, publicPages, repository];
+      await Promise.all(routes.map(source => worker(source)));
+      // 并发请求结束后，给没能完成的少数分段一次低并发续传机会。
+      if (!wholeFile && parts.some(part => part.verified)) {
+        pending.push(...parts.filter(part => !part.verified));
+        if (pending.length) await Promise.all([worker(pages, 2), worker(publicPages, 2)]);
+      }
       if (wholeFile) await wholeFile;
       if (parts.some(part => !part.verified)) throw new Error('Missing data');
     }

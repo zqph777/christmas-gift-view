@@ -22,124 +22,207 @@
 <body>
   <main id="loading">
     <div id="status" role="status">正在打开圣诞礼物…</div>
-    <progress max="100" value="0" aria-label="水晶球加载进度"></progress>
+    <progress max="100" value="0" aria-label="礼物加载进度"></progress>
     <button type="button" hidden>重新连接</button>
   </main>
   <script type="module">
-    const opening = [{"hash":"bb2a24047a93249e38bd5a32b9d18438","size":126926},{"hash":"0361794b6737923f7a860bc0695818f7","size":126926},{"hash":"004e09f8448b76e78b30129be6c727f7","size":126926},{"hash":"e587818dd82bef5c3778de829f861bc3","size":126926},{"hash":"195034588028b61a460a4c10b43c588d","size":126926},{"hash":"f14f2782f12186c7b524c4d3121dd12d","size":126926}];
+    const pack = {"blob":"af8a514a17f99f68e952fbcab37bd42614e8f934","size":9944347,"blockSize":414348,"hashes":["e6c0f67ea79473726cf3e9121b5a4b291f5d54f1bfd5f5990cfe79f15a92dcb8","ca08a500805d0ddec9c2f4d8966eac206c12b9825b221f5de264c978b7dfbeb0","1a0f828c97e4192f73c13ba18b0338831207c59d3a87b5b377a9585001eb1c0d","e0b94644434ecb71395e20420da2e0128088df7c8f9b96b0358da4bda8522070","99b9a51afb26e5a49b7a59489b52842c44c00d3cdd9ceb9b93f9941772df0e7a","61d01271bf036ba43d0705dfd3da47b83eedb31d55263f42ccdf8b6c7366d3c3","918e89e1369118176f1746df79a2fdc32115b5a23ef71e7db1db8ba4b5287a90","5307e0e3ed9322d229d326dcdf57a3666add24e1b7ae0607e5f963d71a261a6d","0ce201ed4ce5b6df17d192ee67b42e66decf86682d57590668e464bb941f6d26","4b05bec65723c1403e06dd82c2f9c849a2b422a2cfd5d9dc8a7a774f523e1a94","f9ccef19daf2ae62b3daba34fb316d1c787e4d3e4173cd1f58846188b3efad1b","2c8805a60f9b4ba7bf6a495487468bddb8decb58e213be4ee49ad66ca0c1e7bd","5bac970a25f89bbd8984dfa525fa19db9e3bfcda8c4ac1fff054c00aacea171b","df320bd451ae19c942cb43953f6fec018a553b76dd63369af03ec2a0adc2c4a4","6be9d858beb9d506ebb5ee01ee837166156d0afe78f5db19746eab9954571c29","2e100d655f061b347a97e304eb0f5740d72d68f84444ba5c63482e57fa46ab05","f267360f314b30786e3cba476b6334c522e4022a256dab5a684d1707978a1edc","87745ee62fbc0a58ed044d2fc4fa7f2fbdbdb035778c0983755c3d3a6a2e52e2","22f7e81faac32810342b6ee8cbd2b7fd62527c04efb013684ad80c49b5d70493","38dbc40fde101ddc59eeb0e059d8abd8ca3b90c447fd74d4a7724ff66980312f","aa2c9135de5dfe5544d52f6732a51d1310b4ac9714785fc3d38d6f936b9b6682","c50beb5b066ae4656a50dabf87958022f2f7c92405a45579a4923928526abc85","8a3bf98ad7194533e8c278590f2bbff7e03d7f46bae9fa3d404ab8b4566de2d9","8efd5d7f4c82a442e641922720cbd6626070cc7e0fdb75d7e3c1ed3c4142f2aa"]};
     const status = document.querySelector('#status');
     const progress = document.querySelector('progress');
     const retry = document.querySelector('button');
     const code = location.hash.slice(1);
     const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-    const cache = window.caches?.open('christmas-gift-view-v3').catch(() => null);
-    let key;
+    const content = new Uint8Array(pack.size);
+    const parts = pack.hashes.map((hash, i) => {
+      const start = i * pack.blockSize;
+      const end = Math.min(start + pack.blockSize, pack.size);
+      const cacheKey = new URL('./cached/' + hash, location.href).href;
+      return {start, end, hash, cacheKey, received: 0, verified: false};
+    });
+    let storage, key;
+    let busy = false;
 
-    async function unlock(encrypted, file) {
-      if (encrypted.byteLength !== file.size) throw new Error('Incomplete file');
-      const digest = await crypto.subtle.digest('SHA-256', encrypted);
-      const hash = Array.from(new Uint8Array(digest, 0, 16), b => b.toString(16).padStart(2, '0')).join('');
-      if (hash !== file.hash) throw new Error('Invalid file');
-      const iv = encrypted.subarray(0, 12);
-      const data = await crypto.subtle.decrypt({name:'AES-GCM', iv}, key, encrypted.subarray(12));
-      return new Uint8Array(data);
-    }
-
-    // 每个小文件独立校验、缓存和重试。重试不需要重下已到达的部分。
-    async function download(file, report = () => {}) {
-      const url = new URL(file.hash + '.bin', location.href).href;
-      const storage = await Promise.race([cache, delay(400)]);
-      if (storage) {
-        try {
-          const saved = await Promise.race([storage.match(url), delay(600)]);
-          if (saved) {
-            const bytes = new Uint8Array(await saved.arrayBuffer());
-            const data = await unlock(bytes, file);
-            report(bytes.length);
-            return data;
-          }
-        } catch (error) {
-          if (error.name === 'OperationError') throw error;
-          storage.delete(url).catch(() => {});
-        }
-      }
-      for (let attempt = 0; ; attempt++) {
-        const controller = new AbortController();
-        let timer;
-        function arm() {
-          clearTimeout(timer);
-          timer = setTimeout(() => controller.abort(), 6500);
-        }
-        try {
-          arm();
-          const response = await fetch(attempt ? url + '?retry=' + attempt : url, {
-            signal: controller.signal, credentials: 'omit', referrerPolicy: 'no-referrer',
-            cache: attempt ? 'reload' : 'default'
-          });
-          if (!response.ok || !response.body) throw new Error('Request failed');
-          const reader = response.body.getReader();
-          const bytes = new Uint8Array(file.size);
-          let count = 0;
-          while (count < bytes.length) {
-            const {done, value} = await reader.read();
-            if (done || !value.length) throw new Error('Interrupted transfer');
-            bytes.set(value, count);
-            count += value.length;
-            arm();
-            report(count);
-          }
-          clearTimeout(timer);
-          const data = await unlock(bytes, file);
-          storage?.put(url, new Response(bytes)).catch(() => {});
-          return data;
-        } catch (error) {
-          controller.abort();
-          clearTimeout(timer);
-          if (error.name === 'OperationError' || attempt >= 2) throw error;
-          report(0, true);
-          await delay(250 * (attempt + 1));
-        }
+    function report(received = parts.reduce((sum, part) => sum + part.received, 0)) {
+      const percent = Math.min(99, Math.floor(100 * received / pack.size));
+      if (progress.value !== percent) {
+        progress.value = percent;
+        status.textContent = '正在打开圣诞礼物… ' + percent + '%';
       }
     }
 
-    const received = new Map();
-    const total = opening.reduce((sum, file) => sum + file.size, 0);
-    const loaded = new Map();
-    async function firstScene(file) {
-      if (!loaded.has(file)) {
-        const task = download(file, (count, reconnecting) => {
-          received.set(file, count);
-          const bytes = [...received.values()].reduce((a, b) => a+b, 0);
-          const percent = Math.floor(100 * bytes / total);
-          progress.value = percent;
-          if (retry.hidden) status.textContent = reconnecting ? '正在重新连接…' : '正在打开圣诞礼物… ' + percent + '%';
-        }).catch(error => {
-          loaded.delete(file);
-          throw error;
+    async function verify(part, bytes) {
+      if (bytes.length !== part.end - part.start) return false;
+      const digest = await crypto.subtle.digest('SHA-256', bytes);
+      const hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+      return hash === part.hash;
+    }
+
+    // 只缓存经过校验的密文。浏览器禁用缓存时仍可直接下载。
+    async function restore() {
+      try {
+        storage = await Promise.race([caches.open('christmas-full-v1'), delay(400)]);
+        if (!storage) return;
+        await Promise.allSettled(parts.map(async part => {
+          const read = storage.match(part.cacheKey).then(hit => hit?.arrayBuffer());
+          const saved = await Promise.race([read, delay(700)]);
+          if (!saved) return;
+          const bytes = new Uint8Array(saved);
+          if (await verify(part, bytes)) {
+            content.set(bytes, part.start);
+            part.received = bytes.length;
+            part.verified = true;
+          }
+        }));
+        report();
+      } catch {
+        storage = null;
+      }
+    }
+
+    const pages = {url: './gift.bin', credentials: 'same-origin'};
+    const publicPages = {url: './gift.bin', credentials: 'omit'};
+    const repository = {
+      url: 'https://api.github.com/repos/zqph777/christmas-gift-view/git/blobs/' + pack.blob,
+      credentials: 'omit'
+    };
+    let repoRequests = 0;
+    let repoAvailable = true;
+    let wholeFile;
+    const active = new Set();
+
+    function save(part, bytes) {
+      part.verified = true;
+      part.received = bytes.length;
+      storage?.put(part.cacheKey, new Response(bytes)).catch(() => {});
+    }
+
+    async function transfer(part, source, attempt) {
+      const offset = part.start + part.received;
+      const headers = {Range: 'bytes=' + offset + '-' + (part.end - 1)};
+      if (source === repository) headers.Accept = 'application/vnd.github.raw+json';
+      const controller = new AbortController();
+      active.add(controller);
+      let timer;
+      function watch() {
+        clearTimeout(timer);
+        timer = setTimeout(() => controller.abort(), 12000);
+      }
+      watch();
+      try {
+        const response = await fetch(source.url, {
+          headers, credentials: source.credentials, referrerPolicy: 'no-referrer',
+          cache: attempt ? 'reload' : 'default', signal: controller.signal
         });
-        loaded.set(file, task);
+        if (response.status === 200 && source !== repository) {
+          // 兼容忽略 Range 的网络代理，只保留一个整包请求。
+          if (wholeFile) return;
+          for (const other of active) {
+            if (other !== controller) other.abort();
+          }
+          wholeFile = readWhole(response, watch);
+          await wholeFile;
+          return;
+        }
+        if (response.status !== 206) throw new Error('Range unavailable');
+        const range = response.headers.get('Content-Range');
+        if (range && range !== 'bytes ' + offset + '-' + (part.end - 1) + '/' + pack.size) {
+          throw new Error('Unexpected range');
+        }
+        const reader = response.body.getReader();
+        while (part.start + part.received < part.end) {
+          const {done, value} = await reader.read();
+          if (wholeFile) return;
+          if (done || value.length > part.end - part.start - part.received) throw new Error('Interrupted');
+          content.set(value, part.start + part.received);
+          part.received += value.length;
+          watch();
+          report();
+        }
+        const bytes = content.subarray(part.start, part.end);
+        if (!(await verify(part, bytes))) {
+          part.received = 0;
+          throw new Error('Corrupt block');
+        }
+        save(part, bytes);
+      } finally {
+        active.delete(controller);
+        clearTimeout(timer);
+        if (!part.verified) controller.abort();
       }
-      return loaded.get(file);
+    }
+
+    async function readWhole(response, watch) {
+      const reader = response.body.getReader();
+      const bytes = new Uint8Array(pack.size);
+      let offset = 0;
+      let next = 0;
+      while (offset < bytes.length) {
+        const {done, value} = await reader.read();
+        if (done) throw new Error('Interrupted');
+        bytes.set(value, offset);
+        offset += value.length;
+        watch();
+        while (next < parts.length && parts[next].end <= offset) {
+          const part = parts[next++];
+          if (part.verified) continue;
+          const block = bytes.subarray(part.start, part.end);
+          if (!(await verify(part, block))) throw new Error('Corrupt block');
+          content.set(block, part.start);
+          save(part, block);
+        }
+        report(offset);
+      }
+    }
+
+    async function download() {
+      const pending = parts.filter(part => !part.verified);
+      wholeFile = null;
+      // 各连接按实际速度领取下一段。仓库接口不可用时，Pages 独立完成余下请求。
+      async function worker(source) {
+        while (pending.length && !wholeFile) {
+          if (source === repository && (!repoAvailable || repoRequests >= 8)) return;
+          const part = pending.shift();
+          let route = source;
+          for (let attempt = 0; attempt < 4 && !wholeFile; attempt++) {
+            if (route === repository) repoRequests++;
+            try {
+              await transfer(part, route, attempt);
+              break;
+            } catch {
+              if (route === repository) repoAvailable = false;
+              route = route === pages ? publicPages : pages;
+              if (attempt < 3) await delay(150 * (attempt + 1));
+            }
+          }
+        }
+      }
+      await Promise.all([pages, publicPages, repository, pages, publicPages, repository].map(worker));
+      if (wholeFile) await wholeFile;
+      if (parts.some(part => !part.verified)) throw new Error('Missing data');
     }
 
     async function openGift() {
+      if (busy) return;
+      busy = true;
       retry.hidden = true;
       status.textContent = '正在打开圣诞礼物…';
       try {
-        const parts = await Promise.all(opening.map(firstScene));
-        const stream = new Blob(parts).stream().pipeThrough(new DecompressionStream('gzip'));
+        await download();
+        const iv = content.subarray(0, 12);
+        const decrypted = await crypto.subtle.decrypt({name:'AES-GCM', iv}, key, content.subarray(12));
+        const stream = new Blob([decrypted]).stream().pipeThrough(new DecompressionStream('gzip'));
         const html = await new Response(stream).text();
         const frame = document.createElement('iframe');
         frame.title = '圣诞礼物';
         frame.allow = 'autoplay';
         frame.addEventListener('load', () => {
-          document.getElementById('loading').hidden = true;
-          loaded.clear();
+          progress.value = 100;
+          document.querySelector('#loading').hidden = true;
         }, {once: true});
-        window.loadGiftFile = download;
         frame.srcdoc = html;
         document.body.append(frame);
       } catch (error) {
+        busy = false;
         if (error.name === 'OperationError') {
           status.textContent = '请使用收到的完整礼物链接。';
           progress.hidden = true;
@@ -161,6 +244,7 @@
         key = await crypto.subtle.importKey('raw', digest, 'AES-GCM', false, ['decrypt']);
         retry.onclick = openGift;
         window.addEventListener('online', () => { if (!retry.hidden) openGift(); });
+        await restore();
         await openGift();
       } catch {
         status.textContent = '请用新版电脑浏览器打开礼物。';
